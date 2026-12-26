@@ -1708,6 +1708,8 @@ class StockAnalysisPipeline:
         if chip_data:
             current_price = getattr(realtime_quote, 'price', 0) if realtime_quote else 0
             enhanced['chip'] = {
+                'date': chip_data.date,
+                'source': chip_data.source,
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,
@@ -3424,6 +3426,17 @@ class StockAnalysisPipeline:
         if df is None or df.empty:
             return None
 
+        from data_provider.base import (
+            extract_volume_missing_dates,
+            normalize_iso_date_set,
+            normalize_iso_date_str,
+        )
+
+        attrs = dict(getattr(df, "attrs", {}))
+        missing_vol_dates = extract_volume_missing_dates(df)
+        amount_unavailable = bool(attrs.get("amount_unavailable"))
+        missing_amt_dates = normalize_iso_date_set(attrs.get("amount_missing_dates"))
+
         frame = df.copy()
         frame.columns = [str(column).lower() for column in frame.columns]
         if "date" in frame.columns:
@@ -3435,13 +3448,25 @@ class StockAnalysisPipeline:
 
         def normalize_row(row: Dict[str, Any]) -> Dict[str, Any]:
             normalized: Dict[str, Any] = {"code": row.get("code") or code}
-            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
-                value = row.get(key)
-                if pd.notna(value):
-                    normalized[key] = float(value)
             row_date = row.get("date")
             if hasattr(row_date, "date"):
                 row_date = row_date.date()
+            row_date_iso = normalize_iso_date_str(row_date)
+            for key in ("open", "high", "low", "close", "volume", "amount", "pct_chg", "ma5", "ma10", "ma20", "volume_ratio"):
+                if key == "volume" and row_date_iso and row_date_iso in missing_vol_dates:
+                    normalized[key] = None
+                    continue
+                if key == "amount" and (amount_unavailable or (row_date_iso and row_date_iso in missing_amt_dates)):
+                    normalized[key] = None
+                    continue
+                value = row.get(key)
+                if pd.notna(value):
+                    numeric = float(value)
+                    if math.isfinite(numeric):
+                        if key == "volume" and numeric < 0:
+                            normalized[key] = None
+                        else:
+                            normalized[key] = numeric
             normalized["date"] = row_date.isoformat() if hasattr(row_date, "isoformat") else str(row_date)
             return normalized
 
@@ -3455,12 +3480,19 @@ class StockAnalysisPipeline:
             yesterday = normalize_row(rows[-2])
             context["yesterday"] = yesterday
             yesterday_volume = yesterday.get("volume")
-            if yesterday_volume:
-                context["volume_change_ratio"] = round(float(today.get("volume", 0)) / float(yesterday_volume), 2)
+            today_volume = today.get("volume")
+            if (
+                yesterday_volume is not None
+                and today_volume is not None
+                and yesterday_volume > 0
+                and today_volume >= 0
+            ):
+                context["volume_change_ratio"] = round(float(today_volume) / float(yesterday_volume), 2)
             yesterday_close = yesterday.get("close")
-            if yesterday_close:
+            today_close = today.get("close")
+            if yesterday_close is not None and today_close is not None and yesterday_close > 0:
                 context["price_change_ratio"] = round(
-                    (float(today.get("close", 0)) - float(yesterday_close)) / float(yesterday_close) * 100,
+                    (float(today_close) - float(yesterday_close)) / float(yesterday_close) * 100,
                     2,
                 )
             context["ma_status"] = self.db._analyze_ma_status(SimpleNamespace(**today))
@@ -5731,11 +5763,24 @@ class StockAnalysisPipeline:
             reset_run_diagnostic_context(diag_token)
             reset_frozen_target_date(token)
     
-    def _prefetch_batch_data(self, stock_codes: List[str], dry_run: bool) -> None:
+    def _prefetch_batch_data(
+        self,
+        stock_codes: List[str],
+        dry_run: bool,
+        *,
+        reference_time: Optional[datetime] = None,
+    ) -> None:
         # Small lists are cheaper to fetch individually.
         if len(stock_codes) >= 5:
+            prefetch_kwargs: Dict[str, Any] = {"days": 30}
+            if reference_time is not None:
+                prefetch_kwargs["end_date"] = get_effective_trading_date(
+                    "cn", current_time=reference_time
+                ).strftime("%Y-%m-%d")
             with _worker_stage("batch", "prefetch_history"):
-                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
+                daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(
+                    stock_codes, **prefetch_kwargs
+                )
             if daily_prefetch_count > 0:
                 logger.info(
                     "[prefetch] component=daily_kline_prefetch action=complete "
@@ -5877,12 +5922,20 @@ class StockAnalysisPipeline:
             if not serial_schedule and (len(stock_codes) >= 5 or not dry_run):
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     prefetch = executor.submit_prefetch(
-                        lambda _: self._prefetch_batch_data(stock_codes, dry_run)
+                        lambda _: self._prefetch_batch_data(
+                            stock_codes,
+                            dry_run,
+                            reference_time=resume_reference_time,
+                        )
                     )
                     if prefetch is not None:
                         prefetch.result()
                 else:
-                    self._prefetch_batch_data(stock_codes, dry_run)
+                    self._prefetch_batch_data(
+                        stock_codes,
+                        dry_run,
+                        reference_time=resume_reference_time,
+                    )
 
             future_to_code = {}
             for idx, code in enumerate(stock_codes):
