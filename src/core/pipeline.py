@@ -96,6 +96,7 @@ from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     current_diagnostic_snapshot,
     get_current_diagnostic_context,
+    record_chip_skip,
     record_history_run,
     record_llm_run,
     record_llm_run_started,
@@ -846,7 +847,9 @@ class StockAnalysisPipeline:
             # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
             # 指数目标跳过筹码分布（INDEX_SKIP_MODULES 能力矩阵）
             chip_data = None
+            chip_miss = None
             if is_index and "chip_distribution" in INDEX_SKIP_MODULES:
+                record_chip_skip("pipeline", "Unsupported")
                 logger.debug(f"{log_stock_name}({code}) skipping chip distribution for index target")
             else:
                 try:
@@ -858,6 +861,9 @@ class StockAnalysisPipeline:
                             f"90%_concentration={chip_data.concentration_90:.2%}"
                         )
                     else:
+                        from src.services.history_loader import get_frozen_target_date
+
+                        chip_miss = (code, get_frozen_target_date() or date.today(), time.monotonic())
                         logger.debug(f"{log_stock_name}({code}) chip distribution fetch failed or disabled")
                 except Exception as e:
                     logger.warning(f"{log_stock_name}({code}) failed to fetch chip distribution: {e}")
@@ -1100,6 +1106,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    chip_miss=chip_miss,
                     volume_unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
                     market_phase_context=market_phase_context_dict,
@@ -1710,6 +1717,7 @@ class StockAnalysisPipeline:
             enhanced['chip'] = {
                 'date': chip_data.date,
                 'source': chip_data.source,
+                **(chip_data.estimate_metadata() if chip_data.source == "local_estimate_baostock" else {}),
                 'profit_ratio': chip_data.profit_ratio,
                 'avg_cost': chip_data.avg_cost,
                 'concentration_90': chip_data.concentration_90,
@@ -2421,6 +2429,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        chip_miss: Optional[Tuple[str, date, float]] = None,
         volume_unverified: bool = False,
         intraday_volume_context: Optional[Dict[str, Any]] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
@@ -2820,6 +2829,7 @@ class StockAnalysisPipeline:
                 db=self.db,
                 report_language=report_language,
                 exclude_query_id=query_id,
+                include_backtest_outcomes=bool(getattr(self.config, "agent_memory_enabled", False)),
             )
             if analysis_memory_section:
                 initial_context["analysis_memory_section"] = analysis_memory_section
@@ -2833,7 +2843,12 @@ class StockAnalysisPipeline:
             # Agent 自己调用搜索工具取证，所以披露计数只能来自这些工具的真实返回；
             # 分析结束后补打的 search_stock_news() 与 Agent 消费的证据无关。
             # 累加器对象在这里持有引用，reset 之后仍可安全读取。
-            news_evidence_token = activate_news_evidence_scope()
+            news_evidence_token = activate_news_evidence_scope(
+                matches=lambda item: self._captured_news_matches_subject(
+                    item, code=code, analysis_target=analysis_target,
+                ),
+                window_days=getattr(self.config, "get_effective_news_window_days", lambda: 3)(),
+            )
             news_evidence = get_current_news_evidence()
             try:
                 if _is_current_stock_cancelled():
@@ -2846,7 +2861,7 @@ class StockAnalysisPipeline:
                     code,
                     unverified=volume_unverified,
                     intraday_volume_context=intraday_volume_context,
-                ), agent_chip_scope(chip_data):
+                ), agent_chip_scope(chip_data, miss=chip_miss):
                     agent_result = executor.run(message, context=initial_context)
             except Exception as exc:
                 record_llm_run(
@@ -2888,8 +2903,13 @@ class StockAnalysisPipeline:
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的
                 # 社交情绪、注入的本地资讯池。这条路径不经过 format_intel_report()，
                 # 但仍不传拼好的整段，避免以后有人往里加会造占位文本的来源。
+                result.agent_news_status = None
+                if result.news_result_count is not None:
+                    result.agent_news_status = news_evidence.analysis_status(
+                        getattr(agent_result, "tool_calls_log", None) or []
+                    )
                 result.news_evidence_present = news_evidence_present(
-                    result.news_result_count,
+                    result.agent_news_status in ("tool_results", "opinion_in_prompt", "summaries_in_prompt"),
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
@@ -5437,7 +5457,7 @@ class StockAnalysisPipeline:
 
         try:
             from src.repositories.portfolio_repo import PortfolioRepository
-            from src.services.portfolio_service import PortfolioService
+            from src.services.portfolio_service import PortfolioService, make_close_lookup
 
             normalized_code = normalize_stock_code(code)
             target_market = (
@@ -5473,22 +5493,20 @@ class StockAnalysisPipeline:
             if trade_count <= 0:
                 return None
 
+            reference_time = current_time or datetime.now().astimezone()
             resume_date = self._resolve_resume_target_date(
                 code,
-                current_time=current_time,
+                current_time=reference_time,
                 analysis_target=analysis_target,
             )
-            reference_date = (
-                current_time.date()
-                if isinstance(current_time, datetime)
-                else date.today()
-            )
-            as_of_date = max(reference_date, resume_date)
+            as_of_date = max(reference_time.date(), resume_date)
+            lookup_close = make_close_lookup(repo, as_of_date, current_time=reference_time)
             snapshot = service.get_portfolio_snapshot(
                 as_of=as_of_date,
                 cost_method="fifo",
                 include_realtime=False,
                 read_only=True,
+                lookup_close=lookup_close,
             )
 
             normalized_targets = {
@@ -5549,13 +5567,10 @@ class StockAnalysisPipeline:
 
             if not price_available:
                 fallback_symbol = normalize_stock_code(code)
-                close_info = (
-                    repo.get_latest_close_with_date(symbol=fallback_symbol, as_of=as_of_date)
-                    if fallback_symbol
-                    else None
-                )
-                if close_info is not None and close_info[0] > 0:
-                    close_price, close_date = close_info
+                holding_market = str(position.get("market") or account.get("market") or market).strip().lower()
+                close_info = lookup_close(holding_market, fallback_symbol) if fallback_symbol else None
+                if close_info is not None and close_info.is_available:
+                    close_price, close_date = close_info.price, close_info.price_date
                     pos_currency = str(position.get("currency") or account.get("base_currency") or "CNY")
                     base_currency = str(account.get("base_currency") or pos_currency)
                     total_cost_val = float(position.get("total_cost") or 0.0)
@@ -5580,7 +5595,7 @@ class StockAnalysisPipeline:
                     price_source = "history_close"
                     price_provider = None
                     price_date = close_date.isoformat() if close_date else None
-                    price_stale = bool(close_date < as_of_date) if close_date else True
+                    price_stale = close_info.is_stale
                     price_available = True
 
             return {

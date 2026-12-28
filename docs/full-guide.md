@@ -473,7 +473,8 @@ Flex Web Service token 只能下载预先配置的 Flex 报表，不能下单、
 | `LONGBRIDGE_*`（可选） | 见官方 [环境变量](https://open.longbridge.com/zh-CN/docs/getting-started#环境变量)；另有 `LONGBRIDGE_STATIC_INFO_TTL_SECONDS` 与 `LONGBRIDGE_CONNECTION_COOLDOWN_SECONDS` | - | 可选 |
 | `ENABLE_REALTIME_QUOTE` | 启用实时行情（关闭后使用历史收盘价分析） | `true` | 可选 |
 | `ENABLE_REALTIME_TECHNICAL_INDICATORS` | 盘中实时技术面：启用时用实时价计算 MA5/MA10/MA20 与多头排列（Issue #234）；关闭则用昨日收盘 | `true` | 可选 |
-| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_DISTRIBUTION` | 启用筹码分布分析。报告「运行状态」按来源说明权限、断连、冷却、未配置或数据不足。连续两次连接失败后该来源暂停 60 秒，仍尝试其他来源。分析已确定目标交易日时，会核对筹码日期。日期缺失或不符时继续尝试其他来源，均不匹配时不使用筹码。同次分析的 Agent 可复用同一标的、同一交易日的有效预取结果。预取尝试完所有可用来源仍无数据时，同一分析中该标的当日的工具查询会暂缓 60 秒，其他标的、交易日和新分析不受这次暂缓影响。运行状态会区分关闭、指数跳过和获取失败，能匹配输入来源时展示交易日。接口不稳定，云端部署建议关闭。GitHub Actions 用户需在 Repository Variables 中设置 `ENABLE_CHIP_DISTRIBUTION=true` 方可启用；workflow 默认关闭。 | `true` | 可选 |
+| `ENABLE_CHIP_ESTIMATE` | 需开启筹码分析并确定目标交易日。仅当沪深 A 股直接来源都不可用时，从 BaoStock 查询不复权日线和换手率。先查 1460 个自然日，期初未换手权重超过 1% 时按需补到 2920、4380 天，上市时间短时提前停止。至少 60 个成交日，交易日连续，目标日须有成交，最终未知权重超过 10% 时不出数。按除权参考价对齐，停牌日不换手。主指标按全周期换手衰减，用日成交均价作为三角分布峰值，加权成本单独用成交均价计算。最近至多 210 个成交日的四价均值、150 档算法仅用于对照获利比例。报告注明估算、日期和来源，无法还原真实持仓。`data/chip_history/` 按股票缓存原始行情，每次重取最近一周并补缺，30 天后重新拉取，缓存不可写时仍可计算。Actions 定时运行需在 Variables 同时开启两个开关。 | `false` | 可选 |
 | `ENABLE_EASTMONEY_PATCH` | 东财接口补丁：东财接口频繁失败（如 RemoteDisconnected、连接被关闭）时建议设为 `true`，注入 NID 令牌与随机 User-Agent 以降低被限流概率 | `false` | 可选 |
 | `REALTIME_SOURCE_PRIORITY` | 实时行情源优先级，逗号分隔；Actions 未设置此 Variable 时保留空值，由运行时按已配置的 Key 自动选择 TickPlus / Tushare / 免费源；显式配置保持用户顺序。需要显式加入 `tickflow` 才会使用 TickFlow 实时行情。 | 见 `.env.example` | 可选 |
 | `ENABLE_FUNDAMENTAL_PIPELINE` | 基本面聚合总开关；关闭时仅返回 `not_supported` 块，不改变原分析链路 | `true` | 可选 |
@@ -1700,6 +1701,8 @@ python main.py --debug
 
 个股分析链路（标准生成、`AGENT_ARCH=single` 的 `AgentExecutor` 与 `AGENT_ARCH=multi` 的 Agent 路径）在生成报告前会读取该股票近 30 天内最近 3 条已保存的分析历史，仅把结构化字段（日期、评分、白名单枚举动作、买入参考价、止损位、目标位）作为「历史分析参考」注入提示词，并排除本轮 `query_id`。旧 LLM 自由文本不会进入提示词；历史查询复用历史列表的代码别名规则（含指数新旧代码、A 股交易所前后缀与港股裸码/显式代码），并保留 ETF 的原始价位精度；索引注册表不可用时显式代码只匹配原始存储拼写。历史仅作连续性参考、不构成买卖依据；提示词不要求且在报告正文中禁止模型描述与历史建议的变化，避免与后续风控改写建议产生冲突。`AGENT_ARCH=multi` 下若开启 `AGENT_MEMORY_ENABLED`，`BaseAgent` 仍会消费 `AgentMemory` 的决策信号复盘；此时不再重复注入旧的同股历史列表，避免与结构化历史参考重复。策略问股/自由对话路径本次不接入该段落。无历史记录或读取失败时该段落自动省略，不新增配置项、不改数据库结构。
 
+在单 Agent 或多 Agent 个股分析中，开启 `AGENT_MEMORY_ENABLED=true` 会为同一批历史记录补充已完成的回测结果。系统核对记录 ID、股票代码、分析日期和 `BACKTEST_ENGINE_VERSION`，按百分比列出已有的 5 日、20 日收益。仅当 `BACKTEST_EVAL_WINDOW_DAYS` 对应的回测方向与显示的动作一致时，才标注该窗口的方向判断是否命中。查不到匹配结果时仍保留原摘要。此功能只读取已有回测，默认关闭，标准生成路径保持原样。
+
 ### 建议动作 Taxonomy（#1390 P0）
 
 个股报告在保留 `operation_advice` 自由文本的同时，新增可选 `action` / `action_label` 字段，作为 Web 历史列表、同股历史、StockBar 和回测结果行的结构化展示辅助。`decision_type` 仍保持旧的 `buy|hold|sell` 三态统计口径；`action` 为空时不会改写既有 `decision_type` 推断链。
@@ -2160,7 +2163,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 删除账户使用软删除语义：默认账户列表、快照、风险、录入入口和事件列表不再显示该账户，但交易、现金流水和公司行动不会被物理清理；如需纠正单条流水，需在账户归档前使用事件列表里的删除修正入口。
 - 交易去重优先使用账户内唯一的 `trade_uid`，缺失时回退到基于日期、代码、方向、数量、价格、费用、税费、币种的确定性哈希。
 - 手工录入和 CSV 提交卖单时，会在同一事务内校验交易日及后续持仓。若补录导致已有卖单超卖，回滚本次写入。手工 API 返回 `409 portfolio_oversell`，错误信息包含实际超卖的日期。CSV 将该行计入 `failed_count`。并发写入冲突仍可能返回 `409 portfolio_busy`。
-- 持仓快照的 `positions[]` 会返回 `price_source`、`price_date`、`price_stale`、`price_available` 等价格元信息；当天快照默认会先尝试实时行情，实时价不可用或非正值时再回退到 `as_of` 当天或之前最近的历史收盘价；传入 `include_realtime=false` 时会跳过实时行情并直接使用本地历史收盘价回退路径，Web 持仓页用该模式优先渲染持仓列表，避免外部实时行情源变慢时阻塞首屏。历史 `as_of` 快照不会拉取实时价，也不会再把成本价静默当作现价；缺价持仓会标记 `price_available=false` 并从市值与未实现盈亏汇总中排除。
+- 持仓快照的 `positions[]` 返回 `price_source`、`price_date`、`price_stale` 和 `price_available`。当前快照优先使用实时正价。实时价不可用或传入 `include_realtime=false` 时，系统从 `as_of` 当天向前查找有效报价，Web 持仓页首屏使用此模式。若交易所已收盘而服务器仍在前一天，当前快照也可使用该次收盘价，账本和汇率仍以 `as_of` 为限。早于服务器当天的历史快照以指定日期的交易所当地日末为准，不取实时价或后续报价。
+- 周末、节假日和下次收盘前，最近已完成交易日的收盘价仍有效。交易所尚未收盘时，更新的盘中报价也不会因服务器跨日而过期。到达市场收盘时点（含提前收盘及竞价规则）后，系统跳过收盘前写入的盘中缓存、空价和非正价。缺少新收盘价时，仍用上一笔有效价格估值并标记 `price_stale=true`。没有可用价格时，标记 `price_available=false`，不以成本价替代，也不计入市值与未实现盈亏汇总。日历不可用时按自然日判断。批量分析按批次参考时间处理持仓代码和同市场别名。
 - 汇率刷新会先尝试在线源；若在线获取失败，则回退到最近一次缓存并标记 `is_stale=true`，避免快照和风险页整体不可用。
 - 当 `PORTFOLIO_FX_UPDATE_ENABLED=false` 时，手动刷新接口会明确返回“在线刷新已禁用”，页面不会误导为“当前没有可刷新的汇率对”。
 - 风险摘要包含集中度、回撤、止损接近度等信息；`sector_concentration` 会优先尝试按板块归类，失败时降级到 `UNCLASSIFIED`，不会阻断风险结果返回。成功获取的所属板块会按股票代码在进程内缓存 24 小时，重复打开持仓页时不再逐只重新请求数据源；获取失败或为空的结果不缓存，下次请求会重试。
